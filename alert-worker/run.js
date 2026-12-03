@@ -17,6 +17,8 @@ const DEFAULT_TZ_OFFSET_MIN = 540; // 日本(JST)
 // (送信済みは alerts に記録するので、広げても二重送信にはならない。読み取り回数は少し増える)
 const MAX_LATE_MS = 120 * MIN;
 const MAX_PER_RUN = 5; // 1グループ1回あたりの最大通知数
+// 「飲んだ」通知: 記録から何分以内のものを通知するか(定期実行の遅れを吸収しつつ、古い記録の大量通知を防ぐ)
+const TAKEN_WINDOW_MS = 90 * MIN;
 const TEST_PUSH = process.env.TEST_PUSH === 'true';
 
 // 公開リポジトリでは Actions のログも誰でも読める。
@@ -38,7 +40,10 @@ async function main() {
   for (const g of groups.docs) {
     try {
       if (TEST_PUSH) await sendTest(db, g);
-      else await processGroup(db, g, now);
+      else {
+        await processGroup(db, g, now);
+        await notifyTaken(db, g, now);
+      }
     } catch (e) {
       console.error(`[${short(g.id)}] グループ処理に失敗:`, e && e.code, e && e.message);
     }
@@ -47,7 +52,7 @@ async function main() {
 }
 
 // メンバーの FCM トークンと、通知オフにした飲む人を集める
-async function loadTargets(db, g) {
+async function loadTargets(db, g, quiet = false) {
   const data = g.data();
   const memberRefs = (data.memberIds || []).map((uid) => db.collection('users').doc(uid));
   const memberDocs = memberRefs.length ? await db.getAll(...memberRefs) : [];
@@ -57,7 +62,7 @@ async function loadTargets(db, g) {
     const d = u.exists ? u.data() : {};
     mutedByUid[u.id] = d.mutedProfiles || [];
     const tokens = d.fcmTokens || [];
-    log(g, `メンバー ${short(u.id)}: ユーザー情報=${u.exists ? 'あり' : 'なし'} / FCMトークン=${tokens.length}件${tokens.length ? `(末尾: ${tokens.map((t) => t.slice(-6)).join(', ')})` : ''}`);
+    if (!quiet) log(g, `メンバー ${short(u.id)}: ユーザー情報=${u.exists ? 'あり' : 'なし'} / FCMトークン=${tokens.length}件${tokens.length ? `(末尾: ${tokens.map((t) => t.slice(-6)).join(', ')})` : ''}`);
     for (const token of tokens) targets.push({ uid: u.id, token });
   }
   return { targets, mutedByUid };
@@ -86,6 +91,7 @@ async function sendTest(db, g) {
     notification: { title: 'テスト通知', body: 'kusurip のアラート送信テストです' },
     android: { priority: 'high', notification: { channelId: 'dose_alert' } },
     apns: { payload: { aps: { sound: 'default' } } },
+    webpush: { headers: { Urgency: 'high' } },
   });
 }
 
@@ -120,6 +126,9 @@ async function processGroup(db, g, now) {
       const d = new Date(dayStart);
       const weekday = d.getUTCDay() === 0 ? 7 : d.getUTCDay(); // 月=1 ... 日=7(アプリと同じ)
       if (!weekdays.includes(weekday)) continue;
+      // 服用の終了日(yyyy-MM-dd)を過ぎたものはアラートしない
+      const dayKey = `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())}`;
+      if (m.endDate && dayKey > m.endDate) continue;
       for (const t of m.times || []) {
         const [hh, mm] = t.split(':').map(Number);
         const schedMs = dayStart + (hh * 60 + mm) * MIN - offsetMs;
@@ -179,6 +188,7 @@ async function processGroup(db, g, now) {
         data: { groupId: g.id, doseId: o.id },
         android: { priority: 'high', notification: { channelId: 'dose_alert' } },
         apns: { payload: { aps: { sound: 'default' } } },
+    webpush: { headers: { Urgency: 'high' } },
       });
     } else {
       log(g, `対象1件: 送信先がないため送信なし(トークン未登録、または通知オフ)`);
@@ -188,6 +198,63 @@ async function processGroup(db, g, now) {
       scheduledAt: Timestamp.fromMillis(o.schedMs),
       sentAt: FieldValue.serverTimestamp(),
     });
+  }
+}
+
+// 誰かが服薬を記録したら、ほかの家族に通知する(記録した本人と、その飲む人の通知をオフにしている人には送らない)
+async function notifyTaken(db, g, now) {
+  const data = g.data();
+  if (data.takenNotifyEnabled === false) {
+    log(g, '「飲んだ」通知: オフ(家族タブの「服薬の記録を家族に通知」)のためスキップ');
+    return;
+  }
+
+  // 最近記録されたものだけを見る(ふだんは0件。読み取りは1回で済む)
+  const since = Timestamp.fromMillis(now - TAKEN_WINDOW_MS);
+  const snap = await g.ref.collection('doses').where('takenAt', '>=', since).get();
+  if (snap.empty) {
+    log(g, `「飲んだ」通知: 直近${TAKEN_WINDOW_MS / MIN}分の服薬記録=0件`);
+    return;
+  }
+
+  // すでに通知したものを除く(送信済みは takenNotices に記録する)
+  const noticeDocs = await db.getAll(...snap.docs.map((d) => g.ref.collection('takenNotices').doc(d.id)));
+  const fresh = snap.docs.filter((_, i) => !noticeDocs[i].exists).slice(0, MAX_PER_RUN);
+  log(g, `「飲んだ」通知: 直近の服薬記録=${snap.size}件 / 未通知=${fresh.length}件`);
+  if (fresh.length === 0) return;
+
+  const profileSnap = await g.ref.collection('profiles').get();
+  const profiles = Object.fromEntries(profileSnap.docs.map((d) => [d.id, d.data()]));
+  const { targets, mutedByUid } = await loadTargets(db, g, true);
+
+  for (const d of fresh) {
+    const r = d.data();
+    const profile = profiles[r.profileId];
+    const med = r.medicationName || 'お薬';
+    const taker = r.takenByName || '家族';
+    let body;
+    if (!profile || !profile.name) body = `${med}を${taker}さんが記録しました`;
+    else if (profile.linkedUid && profile.linkedUid === r.takenBy) body = `${profile.name}さんが${med}を飲みました`;
+    else body = `${profile.name}さんの${med}を${taker}さんが記録しました`;
+
+    const recipients = targets.filter(
+      (t) => t.uid !== r.takenBy && !(mutedByUid[t.uid] || []).includes(r.profileId),
+    );
+    log(g, `  通知先=${recipients.length}件(全トークン${targets.length}件から、記録した本人と通知オフの人を除く)`);
+    if (recipients.length === 0) {
+      log(g, '  → 送る相手がいません。ほかのメンバーが、通知を許可してアプリを開いたことがあるか確認してください');
+    }
+    if (recipients.length > 0) {
+      await send(db, g, recipients, {
+        notification: { title: '服薬を記録しました', body },
+        data: { type: 'taken', groupId: g.id, doseId: d.id },
+        android: { priority: 'high', notification: { channelId: 'dose_taken' } },
+        apns: { payload: { aps: { sound: 'default' } } },
+        webpush: { headers: { Urgency: 'high' } },
+      });
+    }
+    // 送信済みを記録(送信先がなくても記録して、毎回の再判定を避ける)
+    await g.ref.collection('takenNotices').doc(d.id).set({ sentAt: FieldValue.serverTimestamp() });
   }
 }
 
