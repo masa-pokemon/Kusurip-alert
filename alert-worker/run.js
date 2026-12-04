@@ -219,9 +219,24 @@ async function notifyTaken(db, g, now) {
 
   // すでに通知したものを除く(送信済みは takenNotices に記録する)
   const noticeDocs = await db.getAll(...snap.docs.map((d) => g.ref.collection('takenNotices').doc(d.id)));
-  const fresh = snap.docs.filter((_, i) => !noticeDocs[i].exists).slice(0, MAX_PER_RUN);
+  // 古い順に並べる(同じ飲む人の、その日の「最初の記録」を先に処理するため)
+  const fresh = snap.docs
+    .filter((_, i) => !noticeDocs[i].exists)
+    .sort((a, b) => a.data().takenAt.toMillis() - b.data().takenAt.toMillis())
+    .slice(0, MAX_PER_RUN);
   log(g, `「飲んだ」通知: 直近の服薬記録=${snap.size}件 / 未通知=${fresh.length}件`);
   if (fresh.length === 0) return;
+
+  // 通知するのは「飲む人ごとの、その日の最初の記録」だけ。日付はグループの現地時刻で数える。
+  // 通知(または判断)済みの日は、takenNotices に day_<飲む人ID>_<日付> という印を残す
+  const offsetMs = (data.tzOffsetMinutes ?? DEFAULT_TZ_OFFSET_MIN) * MIN;
+  const dayMarkerOf = (r) => {
+    const d = new Date(r.takenAt.toMillis() + offsetMs);
+    return `day_${r.profileId}_${d.getUTCFullYear()}${pad(d.getUTCMonth() + 1)}${pad(d.getUTCDate())}`;
+  };
+  const markerIds = [...new Set(fresh.map((d) => dayMarkerOf(d.data())))];
+  const markerDocs = await db.getAll(...markerIds.map((id) => g.ref.collection('takenNotices').doc(id)));
+  const doneMarkers = new Set(markerDocs.filter((m) => m.exists).map((m) => m.id));
 
   const profileSnap = await g.ref.collection('profiles').get();
   const profiles = Object.fromEntries(profileSnap.docs.map((d) => [d.id, d.data()]));
@@ -229,6 +244,13 @@ async function notifyTaken(db, g, now) {
 
   for (const d of fresh) {
     const r = d.data();
+    const marker = dayMarkerOf(r);
+    if (doneMarkers.has(marker)) {
+      // この飲む人の、今日の最初の記録は、すでに扱った。2回目以降は通知しない
+      log(g, '  今日の2回目以降の記録のため、通知しません');
+      await g.ref.collection('takenNotices').doc(d.id).set({ sentAt: FieldValue.serverTimestamp(), skipped: true });
+      continue;
+    }
     const profile = profiles[r.profileId];
     const med = r.medicationName || 'お薬';
     const taker = r.takenByName || '家族';
@@ -254,6 +276,8 @@ async function notifyTaken(db, g, now) {
       });
     }
     // 送信済みを記録(送信先がなくても記録して、毎回の再判定を避ける)
+    doneMarkers.add(marker);
+    await g.ref.collection('takenNotices').doc(marker).set({ sentAt: FieldValue.serverTimestamp() });
     await g.ref.collection('takenNotices').doc(d.id).set({ sentAt: FieldValue.serverTimestamp() });
   }
 }
